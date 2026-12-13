@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Ямы">
+<meta name="theme-color" content="#111">
+<title>Ямы</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#111;color:#eee;font:17px/1.4 -apple-system,system-ui,sans-serif;-webkit-user-select:none;user-select:none}
+body{display:flex;flex-direction:column;gap:12px;padding:max(12px,env(safe-area-inset-top)) 12px max(12px,env(safe-area-inset-bottom))}
+#hole{flex:1;border:0;border-radius:28px;background:#d62828;color:#fff;font-size:64px;font-weight:800;touch-action:manipulation}
+#hole:active{background:#a51d1d}
+#hole small{display:block;font-size:20px;font-weight:500;opacity:.85}
+#status{text-align:center;min-height:1.4em;color:#bbb}
+.row{display:flex;gap:10px}
+.row button{flex:1;min-height:56px;border:0;border-radius:14px;background:#2a2a2a;color:#eee;font-size:17px}
+#drive.on{background:#1f7a3a}
+</style>
+</head>
+<body>
+<div id="status">Определяю GPS…</div>
+<button id="hole">ЯМА<small id="count"></small></button>
+<div class="row">
+  <button id="drive">Предупреждать: выкл</button>
+  <button id="undo">Отменить</button>
+</div>
+<div class="row">
+  <button id="export">Экспорт KML</button>
+</div>
+<script>
+{
+const KEY = 'potholes';
+const ALERT_M = 150;   // beep when a saved pothole is this close
+const RESET_M = 300;   // pothole can alert again after we move this far away
+let holes = [];
+try { holes = JSON.parse(localStorage.getItem(KEY)) || []; } catch {}
+let pos = null, driving = false, wake = null, audio = null;
+const alerted = new Set();
+const $ = id => document.getElementById(id);
+
+function dist(a, b) { // haversine, metres
+  const r = Math.PI / 180, dLat = (b.lat - a.lat) * r, dLon = (b.lon - a.lon) * r;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dLon / 2) ** 2;
+  return 12742000 * Math.asin(Math.sqrt(h));
+}
+// self-check: 0.001° latitude ≈ 111 m
+console.assert(Math.abs(dist({lat:48.29,lon:25.94},{lat:48.291,lon:25.94}) - 111.2) < 1, 'dist');
+
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(holes)); } catch { $('status').textContent = 'Не удалось сохранить!'; }
+  $('count').textContent = 'отмечено: ' + holes.length;
+}
+
+function beep(freq, ms, times = 1) {
+  if (!audio) return;
+  for (let i = 0; i < times; i++) {
+    const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + i * (ms + 80) / 1000;
+    o.frequency.value = freq; o.connect(g); g.connect(audio.destination);
+    g.gain.setValueAtTime(0.6, t); g.gain.exponentialRampToValueAtTime(0.001, t + ms / 1000);
+    o.start(t); o.stop(t + ms / 1000);
+  }
+}
+function unlockAudio() { // iOS allows audio only after a tap
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  audio.resume();
+}
+
+function check() {
+  if (!driving || !pos) return;
+  for (const h of holes) {
+    const d = dist(pos, h);
+    if (d < ALERT_M && !alerted.has(h.t)) { alerted.add(h.t); beep(880, 180, 3); $('status').textContent = 'Яма через ~' + Math.round(d) + ' м'; }
+    else if (d > RESET_M) alerted.delete(h.t);
+  }
+}
+
+navigator.geolocation.watchPosition(p => {
+  pos = { lat: p.coords.latitude, lon: p.coords.longitude, acc: Math.round(p.coords.accuracy) };
+  if (!driving) $('status').textContent = 'GPS ок, точность ' + pos.acc + ' м';
+  check();
+}, e => { $('status').textContent = 'Нет доступа к GPS: ' + e.message; }, { enableHighAccuracy: true, maximumAge: 1000 });
+
+$('hole').onclick = () => {
+  unlockAudio();
+  if (!pos) { $('status').textContent = 'Ещё нет GPS — подождите'; beep(200, 300); return; }
+  holes.push({ lat: pos.lat, lon: pos.lon, acc: pos.acc, t: Date.now() });
+  alerted.add(holes.at(-1).t); // don't warn about the one just marked
+  save(); beep(660, 120);
+  $('status').textContent = 'Записано (±' + pos.acc + ' м)';
+};
+
+$('undo').onclick = () => {
+  if (!holes.length) return;
+  holes.pop(); save(); $('status').textContent = 'Последняя отметка удалена';
+};
+
+$('drive').onclick = async () => {
+  unlockAudio();
+  driving = !driving;
+  $('drive').classList.toggle('on', driving);
+  $('drive').textContent = 'Предупреждать: ' + (driving ? 'вкл' : 'выкл');
+  if (driving) { beep(880, 100); try { wake = await navigator.wakeLock.request('screen'); } catch {} check(); }
+  else { wake?.release(); wake = null; }
+};
+// wake lock drops when the app goes to background; take it again on return
+document.addEventListener('visibilitychange', async () => {
+  if (driving && document.visibilityState === 'visible') try { wake = await navigator.wakeLock.request('screen'); } catch {}
+});
+
+$('export').onclick = async () => {
+  const pm = holes.map((h, i) => `<Placemark><name>Яма ${i + 1}</name><description>${new Date(h.t).toLocaleString('ru-RU')}, ±${h.acc} м</description><Point><coordinates>${h.lon},${h.lat}</coordinates></Point></Placemark>`).join('\n');
+  const kml = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Ямы</name>\n${pm}\n</Document></kml>`;
+  const file = new File([kml], 'yamy-' + new Date().toLocaleDateString('sv') + '.kml', { type: 'application/vnd.google-earth.kml+xml' });
+  if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); } catch {} return; }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+};
+
+save();
+}
+</script>
+</body>
+</html>
